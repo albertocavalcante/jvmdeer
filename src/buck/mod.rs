@@ -106,31 +106,101 @@ pub fn generate(output_dir: &Path, resolution: &Resolution) -> Result<()> {
     Ok(())
 }
 
+fn target_labels(target: &str) -> [String; 2] {
+    [target.to_owned(), format!("{target}_jar")]
+}
+
+fn assign_targets(artifacts: &[&ResolvedArtifact]) -> (HashMap<String, String>, HashSet<String>) {
+    let mut counts = HashMap::new();
+    for artifact in artifacts {
+        for label in target_labels(&artifact.target_name()) {
+            *counts.entry(label).or_insert(0) += 1;
+        }
+    }
+
+    let mut lookup = HashMap::new();
+    let mut occupied = HashSet::new();
+    let mut collisions = Vec::new();
+    for &artifact in artifacts {
+        let target = artifact.target_name();
+        let labels = target_labels(&target);
+        if labels.iter().all(|label| counts[label] == 1) {
+            occupied.extend(labels);
+            lookup.insert(artifact.coordinate(), target);
+        } else {
+            collisions.push(artifact);
+        }
+    }
+
+    // Reserve all non-conflicting names first. Qualify collisions in coordinate order so any
+    // numeric fallback is independent of the resolver's iteration order.
+    collisions.sort_unstable_by_key(|artifact| artifact.coordinate());
+    for artifact in collisions {
+        let group = artifact.group_id.replace(['-', '.'], "_");
+        let base = format!("{group}_{}", artifact.target_name());
+        let mut candidate = base.clone();
+        for suffix in 2.. {
+            let labels = target_labels(&candidate);
+            if labels.iter().all(|label| !occupied.contains(label)) {
+                occupied.extend(labels);
+                lookup.insert(artifact.coordinate(), candidate);
+                break;
+            }
+            candidate = format!("{base}_{suffix}");
+        }
+    }
+    (lookup, occupied)
+}
+
 fn generate_buck_content(resolution: &Resolution) -> (String, usize) {
     let mut output = String::from(HEADER);
     let mut skipped = 0;
-    let mut seen_aliases: HashSet<String> = HashSet::new();
-
-    // Build coordinate -> target name lookup for deps
-    let dep_lookup: HashMap<String, String> = resolution
-        .artifacts
-        .iter()
-        .map(|a| (a.coordinate(), a.target_name()))
-        .collect();
-
+    let mut coordinates = HashSet::new();
+    let mut artifacts = Vec::new();
     for artifact in &resolution.artifacts {
-        let Some(rules) = artifact_to_rules(artifact, &dep_lookup, &mut seen_aliases) else {
+        let coord = artifact.coordinate();
+        if artifact.sha256.is_none() && artifact.sha1.is_none() {
             skipped += 1;
-            let _ = writeln!(
-                output,
-                "# SKIPPED: {} - no checksum\n",
-                artifact.coordinate()
-            );
+            warn!("Skipping {coord} - no checksum");
+            let _ = writeln!(output, "# SKIPPED: {coord} - no checksum\n");
+        } else if coordinates.insert(coord) {
+            artifacts.push(artifact);
+        }
+    }
+
+    let (dep_lookup, occupied) = assign_targets(&artifacts);
+    let mut aliases = HashMap::new();
+    let mut ambiguous_aliases = HashSet::new();
+    for &artifact in &artifacts {
+        let name = artifact.alias_name();
+        let owner = (&artifact.group_id, &artifact.artifact_id);
+        if aliases
+            .insert(name.clone(), owner)
+            .is_some_and(|other| other != owner)
+        {
+            ambiguous_aliases.insert(name);
+        }
+    }
+
+    let mut seen_aliases = HashSet::new();
+    for artifact in artifacts {
+        let coord = artifact.coordinate();
+        let target = &dep_lookup[&coord];
+        let alias = artifact.alias_name();
+        let alias = if !seen_aliases.insert(alias.clone()) {
+            None
+        } else if ambiguous_aliases.contains(&alias) || occupied.contains(&alias) {
+            warn!("Skipping conflicting Buck alias {alias}");
+            None
+        } else {
+            Some(alias)
+        };
+        let Some(rules) = artifact_to_rules(artifact, target, &dep_lookup, alias) else {
             continue;
         };
 
         // Add comment with coordinate
-        let _ = writeln!(output, "# {}", artifact.coordinate());
+        let _ = writeln!(output, "# {coord}");
 
         for rule in rules {
             output.push_str(&rule.to_starlark());
@@ -143,12 +213,10 @@ fn generate_buck_content(resolution: &Resolution) -> (String, usize) {
 
 fn artifact_to_rules(
     artifact: &ResolvedArtifact,
+    target: &str,
     dep_lookup: &HashMap<String, String>,
-    seen_aliases: &mut HashSet<String>,
+    alias_name: Option<String>,
 ) -> Option<Vec<Rule>> {
-    let target = artifact.target_name();
-    let alias_name = artifact.alias_name();
-
     // Must have a checksum
     let (sha256, sha1) = match (&artifact.sha256, &artifact.sha1) {
         (Some(sha256), _) => (Some(sha256.clone()), None),
@@ -191,15 +259,14 @@ fn artifact_to_rules(
             url,
         }),
         Rule::PrebuiltJar(PrebuiltJar {
-            name: target.clone(),
+            name: target.to_owned(),
             binary_jar: format!(":{target}_jar"),
             deps,
             visibility: vec!["PUBLIC"],
         }),
     ];
 
-    // Add alias only for first occurrence
-    if seen_aliases.insert(alias_name.clone()) {
+    if let Some(alias_name) = alias_name {
         rules.push(Rule::Alias(Alias {
             name: alias_name,
             actual: format!(":{target}"),
@@ -338,5 +405,47 @@ mod tests {
         // Count alias rules - should only be one
         let alias_count = content.matches("alias(").count();
         assert_eq!(alias_count, 1);
+    }
+
+    #[test]
+    fn test_same_artifact_in_two_groups_has_distinct_targets_and_deps() {
+        let mut consumer = make_artifact("org.example", "consumer", "2.0");
+        consumer.dependencies = vec!["org.a:core:1.0".to_string(), "org.b:core:1.0".to_string()];
+        let resolution = Resolution {
+            artifacts: vec![
+                make_artifact("org.a", "core", "1.0"),
+                make_artifact("org.b", "core", "1.0"),
+                consumer,
+            ],
+        };
+        let (content, skipped) = generate_buck_content(&resolution);
+        assert_eq!(skipped, 0);
+        for target in ["org_a_core_1_0", "org_b_core_1_0"] {
+            assert!(content.contains(&format!("name = \"{target}\"")));
+            assert!(content.contains(&format!("name = \"{target}_jar\"")));
+            assert!(content.contains(&format!("binary_jar = \":{target}_jar\"")));
+            assert!(content.contains(&format!("\":{target}\"")));
+        }
+        assert!(content.contains("name = \"consumer_2_0\""));
+        assert!(!content.contains("name = \"core\""));
+    }
+
+    #[test]
+    fn test_punctuation_and_jar_suffix_collisions_do_not_create_duplicate_labels() {
+        let resolution = Resolution {
+            artifacts: vec![
+                make_artifact("org.a", "core", "1.0"),
+                make_artifact("org-a", "core", "1.0"),
+                make_artifact("org.b", "core", "1.0-jar"),
+            ],
+        };
+        let (content, skipped) = generate_buck_content(&resolution);
+        assert_eq!(skipped, 0);
+        let labels: Vec<_> = content
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("name = "))
+            .collect();
+        assert_eq!(labels.len(), 6);
+        assert_eq!(labels.iter().collect::<HashSet<_>>().len(), labels.len());
     }
 }
