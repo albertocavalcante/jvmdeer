@@ -279,7 +279,10 @@ impl Resolver for CoursierResolver {
                 let repos = repos.clone();
 
                 futures.push(async move {
-                    let parsed = parse_coordinate(&dep.coord);
+                    let parsed = parse_coordinate(&dep.coord).map(|coord| {
+                        let (group, artifact, version) = coord.gav();
+                        (group.to_owned(), artifact.to_owned(), version.to_owned())
+                    });
                     (dep, parsed, repos)
                 });
             }
@@ -326,17 +329,35 @@ impl Resolver for CoursierResolver {
 // Coordinate and URL helpers
 // ============================================================================
 
-fn parse_coordinate(coord: &str) -> Result<(String, String, String)> {
-    let parts: Vec<&str> = coord.split(':').collect();
-    if parts.len() >= 3 {
-        Ok((
-            parts[0].to_string(),
-            parts[1].to_string(),
-            parts[2].to_string(),
-        ))
-    } else {
-        bail!("Invalid coordinate format (expected group:artifact:version): {coord}")
+struct CoursierCoordinate<'a> {
+    // Keep the report's optional type and classifier between artifact and version.
+    parts: Vec<&'a str>,
+}
+
+impl<'a> CoursierCoordinate<'a> {
+    fn gav(&self) -> (&'a str, &'a str, &'a str) {
+        (
+            self.parts[0],
+            self.parts[1],
+            self.parts[self.parts.len() - 1],
+        )
     }
+}
+
+fn parse_coordinate(coord: &str) -> Result<CoursierCoordinate<'_>> {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if !(3..=5).contains(&parts.len()) || parts.contains(&"") {
+        bail!(
+            "Invalid Coursier coordinate (expected group:artifact[:type[:classifier]]:version): {coord}"
+        );
+    }
+    Ok(CoursierCoordinate { parts })
+}
+
+/// Project a report coordinate to the current BUCK target lookup key.
+pub fn normalized_coursier_coordinate(coord: &str) -> Option<String> {
+    let (group, artifact, version) = parse_coordinate(coord).ok()?.gav();
+    Some(format!("{group}:{artifact}:{version}"))
 }
 
 /// Validate that a URL uses an allowed scheme.
@@ -565,25 +586,42 @@ mod tests {
 
     #[test]
     fn test_parse_coordinate() {
-        let (g, a, v) = parse_coordinate("com.google.guava:guava:33.0.0-jre").unwrap();
+        let coord = parse_coordinate("com.google.guava:guava:33.0.0-jre").unwrap();
+        let (g, a, v) = coord.gav();
         assert_eq!(g, "com.google.guava");
         assert_eq!(a, "guava");
         assert_eq!(v, "33.0.0-jre");
     }
 
     #[test]
-    fn test_parse_coordinate_with_classifier() {
-        // Coordinates with classifier should still parse (classifier ignored for now)
-        let (g, a, v) = parse_coordinate("com.example:lib:1.0:sources").unwrap();
+    fn test_parse_coordinate_with_type() {
+        let coord = parse_coordinate("com.example:lib:jar:1.0").unwrap();
+        let (g, a, v) = coord.gav();
         assert_eq!(g, "com.example");
         assert_eq!(a, "lib");
         assert_eq!(v, "1.0");
+        assert_eq!(coord.parts[2], "jar");
+    }
+
+    #[test]
+    fn test_parse_coordinate_with_classifier() {
+        let coord = parse_coordinate(
+            "io.netty:netty-transport-native-epoll:jar:linux-x86_64:4.1.100.Final",
+        )
+        .unwrap();
+        let (g, a, v) = coord.gav();
+        assert_eq!(g, "io.netty");
+        assert_eq!(a, "netty-transport-native-epoll");
+        assert_eq!(v, "4.1.100.Final");
+        assert_eq!(coord.parts[2..4], ["jar", "linux-x86_64"]);
     }
 
     #[test]
     fn test_parse_coordinate_invalid() {
         assert!(parse_coordinate("invalid").is_err());
         assert!(parse_coordinate("group:artifact").is_err());
+        assert!(parse_coordinate("group:artifact:jar:classifier:extra:1.0").is_err());
+        assert!(parse_coordinate("group:artifact:jar:").is_err());
         assert!(parse_coordinate("").is_err());
     }
 

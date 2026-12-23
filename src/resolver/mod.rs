@@ -2,7 +2,7 @@
 
 mod coursier;
 
-pub use coursier::{CoursierResolver, maven_url};
+pub use coursier::{CoursierResolver, maven_url, normalized_coursier_coordinate};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

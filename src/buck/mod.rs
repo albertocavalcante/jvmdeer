@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use tracing::{debug, warn};
 
-use crate::resolver::{Resolution, ResolvedArtifact, maven_url};
+use crate::resolver::{Resolution, ResolvedArtifact, maven_url, normalized_coursier_coordinate};
 
 // ============================================================================
 // Starlark rule types
@@ -179,7 +179,12 @@ fn artifact_to_rules(
     let deps: BTreeSet<String> = artifact
         .dependencies
         .iter()
-        .filter_map(|coord| dep_lookup.get(coord).map(|t| format!(":{t}")))
+        .filter_map(|coord| {
+            dep_lookup
+                .get(coord)
+                .or_else(|| dep_lookup.get(&normalized_coursier_coordinate(coord)?))
+                .map(|t| format!(":{t}"))
+        })
         .collect();
 
     let mut rules = vec![
@@ -322,6 +327,40 @@ mod tests {
 
         assert!(content.contains("deps = ["));
         assert!(content.contains(":failureaccess_1_0_2"));
+    }
+
+    #[test]
+    fn test_deps_generation_with_coursier_coordinates() {
+        let mut consumer = make_artifact("com.example", "consumer", "1.0");
+        consumer.dependencies = vec![
+            "com.example:lib:jar:2.0".to_string(),
+            "io.netty:netty-transport-native-epoll:jar:linux-x86_64:4.1.100.Final".to_string(),
+            "com.example:lib:jar:9.9".to_string(),
+        ];
+        let resolution = Resolution {
+            artifacts: vec![
+                consumer,
+                make_artifact("com.example", "lib", "2.0"),
+                make_artifact("io.netty", "netty-transport-native-epoll", "4.1.100.Final"),
+            ],
+        };
+
+        let (content, skipped) = generate_buck_content(&resolution);
+        assert_eq!(skipped, 0);
+        let consumer_rule = content
+            .split("prebuilt_jar(")
+            .find(|rule| rule.contains("name = \"consumer_1_0\""))
+            .unwrap();
+        let (_, deps) = consumer_rule.split_once("deps = [").unwrap();
+        let (deps, _) = deps.split_once(']').unwrap();
+        let deps: Vec<_> = deps
+            .split(',')
+            .map(str::trim)
+            .filter(|dep| !dep.is_empty())
+            .collect();
+        let lib = "\":lib_2_0\"";
+        let netty = "\":netty_transport_native_epoll_4_1_100_Final\"";
+        assert_eq!(deps, [lib, netty]);
     }
 
     #[test]
